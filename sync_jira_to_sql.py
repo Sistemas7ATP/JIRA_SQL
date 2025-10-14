@@ -1,9 +1,9 @@
 import os
 import sys
 import time
-import csv
 import requests
 import pyodbc
+from datetime import datetime
 from requests.auth import HTTPBasicAuth
 from dotenv import load_dotenv
 
@@ -28,9 +28,43 @@ if not (AZURE_SQL_SERVER and AZURE_SQL_DATABASE and AZURE_SQL_USER and AZURE_SQL
     print("Faltan variables SQL en .env (AZURE_SQL_SERVER, AZURE_SQL_DATABASE, AZURE_SQL_USER, AZURE_SQL_PASSWORD)")
     sys.exit(1)
 
-# ===================== 2) Conectar a Azure SQL =====================
+# ===================== 2) Helpers =====================
+def parse_jira_dt(dt_str: str):
+    """
+    Acepta formatos comunes devueltos por Jira, por ejemplo:
+    - 2025-10-14T17:22:11.123+0000
+    - 2025-10-14T17:22:11.123Z
+    - 2025-10-14T17:22:11.123+00:00
+    Devuelve datetime naive (sin tz) para que sea compatible con columnas DATETIME.
+    """
+    if not dt_str:
+        return None
+    s = dt_str.strip()
+    try:
+        # 'Z' (UTC) -> '+00:00'
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        # '+0000' / '-0600' -> '+00:00' / '-06:00'
+        if len(s) > 5 and (s[-5] in ['+', '-']) and s[-3] != ':':
+            s = s[:-2] + ":" + s[-2:]
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=None)
+    except Exception:
+        try:
+            # Fallback: elimina tz y parsea básico
+            base = s
+            for ch in ['+00:00', '-00:00']:
+                base = base.replace(ch, '')
+            if base.endswith('+0000') or base.endswith('-0000'):
+                base = base[:-5]
+            if base.endswith('Z'):
+                base = base[:-1]
+            return datetime.fromisoformat(base).replace(tzinfo=None)
+        except Exception:
+            return None
+
+# ===================== 3) Conectar a Azure SQL =====================
 def get_sql_connection():
-    # Encrypt/TrustServerCertificate para Azure; ajustar si tu política TLS lo requiere.
     conn_str = (
         f"DRIVER={{{AZURE_SQL_ODBC_DRIVER}}};"
         f"SERVER={AZURE_SQL_SERVER};"
@@ -43,10 +77,10 @@ def get_sql_connection():
         cn = pyodbc.connect(conn_str)
         return cn
     except pyodbc.Error as e:
-        print("Error conectando a SQL:", e)
+        print("❌ Error conectando a SQL:", e)
         sys.exit(1)
 
-# ===================== 3) Leer usuarios desde TXT =====================
+# ===================== 4) Leer usuarios desde TXT =====================
 def read_users_txt(path="users.txt"):
     """
     Acepta:
@@ -56,7 +90,7 @@ def read_users_txt(path="users.txt"):
     """
     users = []
     if not os.path.exists(path):
-        print(f"No existe {path}. Crea ese archivo con accountIds (y opcional email).")
+        print(f"❌ No existe {path}. Crea ese archivo con accountIds (y opcional email).")
         sys.exit(1)
 
     with open(path, "r", encoding="utf-8") as f:
@@ -69,12 +103,13 @@ def read_users_txt(path="users.txt"):
                 users.append({"accountId": accountId.strip(), "email": email.strip()})
             else:
                 users.append({"accountId": line, "email": ""})
+
     if not users:
-        print("users.txt está vacío.")
+        print("❌ users.txt está vacío.")
         sys.exit(1)
     return users
 
-# ===================== 4) Consulta JIRA con paginación =====================
+# ===================== 5) Consulta JIRA con paginación =====================
 def fetch_issues_for_user(account_id):
     """
     Trae issues asignados a ese usuario, excluyendo todo lo 'Done' (cualquier variante),
@@ -122,7 +157,7 @@ def fetch_issues_for_user(account_id):
         time.sleep(0.2)
     return all_issues
 
-# ===================== 5) Upsert (INSERT/UPDATE) a SQL =====================
+# ===================== 6) Upsert (INSERT/UPDATE) a SQL =====================
 MERGE_SQL = """
 MERGE dbo.ProyectosJiraTest AS T
 USING (VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)) AS S([Key],[Proyect],[Status],[Summary],[Assignee],[Created],[Updated],[URL],[Email])
@@ -152,23 +187,26 @@ def upsert_rows(conn, rows):
             cur.execute(MERGE_SQL, r)
         conn.commit()
 
-# ===================== 6) Transformar issues de JIRA a filas SQL =====================
+# ===================== 7) Transformar issues de JIRA a filas SQL =====================
 def map_issue_to_row(base_url, issue, email_from_list=""):
     """
     Convierte un issue JSON a la tupla que insertaremos en SQL.
     """
     fields = issue.get("fields", {}) or {}
-    key = issue.get("key", issue.get("id", ""))
+    key = issue.get("key", issue.get("id", "")) or ""
 
     project_key = ((fields.get("project") or {}).get("key")) or ""
     status_name = ((fields.get("status") or {}).get("name")) or ""
-    summary = (fields.get("summary") or "")[:4000]  # por si acaso
+    summary = (fields.get("summary") or "")
+    # Por seguridad, si resumen fuera larguísimo, puedes recortar (tu columna es NVARCHAR(MAX), así que no es necesario)
     assignee_name = ((fields.get("assignee") or {}).get("displayName")) or ""
-    created = fields.get("created") or None
-    updated = fields.get("updated") or None
-    url = f"{base_url}/browse/{key}"
 
-    # Email: preferimos el del TXT; si no hay, dejamos ""
+    created_raw = fields.get("created") or None
+    updated_raw = fields.get("updated") or None
+    created = parse_jira_dt(created_raw)
+    updated = parse_jira_dt(updated_raw)
+
+    url = f"{base_url}/browse/{key}"
     email_final = email_from_list or ""
 
     return (
@@ -177,19 +215,17 @@ def map_issue_to_row(base_url, issue, email_from_list=""):
         status_name,    # [Status]
         summary,        # [Summary]
         assignee_name,  # [Assignee]
-        created,        # [Created]
-        updated,        # [Updated]
+        created,        # [Created]  -> datetime naive
+        updated,        # [Updated]  -> datetime naive
         url,            # [URL]
         email_final     # [Email]
     )
 
-# ===================== 7) Flujo principal =====================
+# ===================== 8) Flujo principal =====================
 def main():
-    # 1) Conectar SQL
     conn = get_sql_connection()
     print("Conectado a SQL.")
 
-    # 2) Leer usuarios
     users = read_users_txt("users.txt")
     print(f"👥 Usuarios en users.txt: {len(users)}")
 
@@ -205,10 +241,8 @@ def main():
         print(f"   → Tareas encontradas (no Done): {len(issues)}")
         total_consultados += len(issues)
 
-        # 3) Transformar a filas SQL
         rows = [map_issue_to_row(BASE_URL, it, email_txt) for it in issues]
 
-        # 4) Upsert
         if rows:
             upsert_rows(conn, rows)
             total_insertados += len(rows)
@@ -216,9 +250,10 @@ def main():
 
     conn.close()
     print("\n====================")
-    print(f"Listo. Issues procesados: {total_consultados}")
-    print(f"Filas upsert en SQL: {total_insertados}")
+    print(f"✅ Listo. Issues procesados: {total_consultados}")
+    print(f"🗂️  Filas upsert en SQL: {total_insertados}")
     print("====================\n")
 
 if __name__ == "__main__":
     main()
+
