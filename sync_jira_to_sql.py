@@ -77,7 +77,7 @@ def get_sql_connection():
         cn = pyodbc.connect(conn_str)
         return cn
     except pyodbc.Error as e:
-        print("❌ Error conectando a SQL:", e)
+        print("Error conectando a SQL:", e)
         sys.exit(1)
 
 # ===================== 4) Leer usuarios desde TXT =====================
@@ -105,7 +105,7 @@ def read_users_txt(path="users.txt"):
                 users.append({"accountId": line, "email": ""})
 
     if not users:
-        print("❌ users.txt está vacío.")
+        print("users.txt está vacío.")
         sys.exit(1)
     return users
 
@@ -250,8 +250,8 @@ def main():
 
     conn.close()
     print("\n====================")
-    print(f"✅ Listo. Issues procesados: {total_consultados}")
-    print(f"🗂️  Filas upsert en SQL: {total_insertados}")
+    print(f"Listo. Issues procesados: {total_consultados}")
+    print(f"Filas upsert en SQL: {total_insertados}")
     print("====================\n")
 
 if __name__ == "__main__":
